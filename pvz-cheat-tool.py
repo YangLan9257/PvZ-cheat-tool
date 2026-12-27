@@ -120,6 +120,15 @@ Z_BUTTER = 0xB0
 Z_FREEZE = 0xB4
 Z_HYPNOTIZED = 0xB8
 Z_BA = 0xBA
+# 0xBD: 该僵尸是否站在水池格里。
+Z_IN_POOL = 0xBD
+# 0xBE: 引擎命中判定里的"特殊状态"标志(气球飘在空中、矿工在地下等)。
+# 反汇编 0x475072: `cmp byte [zombie+0xBE],0`, 非 0 时普通子弹直接跳过。
+Z_MASK = 0xBE
+# 0x51: 潜水僵尸的"露头"标志。反汇编 Zombie::CanBeHit(0x5466CE):
+#   类型==11(潜水) && in_pool && [+0x51]==0  → 判定为沉在水下, 返回"打不到";
+#   它浮出水面啃植物时 +0x51 非 0, 这时才吃子弹。
+Z_SURFACED = 0x51
 Z_BODY_HP = 0xC8
 Z_BODY_MAX = 0xCC
 Z_HELM_HP = 0xD0
@@ -168,6 +177,14 @@ TRACKABLE_PROJECTILE_TYPES = {0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12}
 # 投掷类子弹(卷心菜/西瓜/冰瓜/玉米粒/黄油)原本靠 z 高度落地判定命中，
 # 改成直行后需要把 z 压到地面，否则会一直飘在空中打不到僵尸。
 LOB_PROJECTILE_TYPES = {2, 3, 5, 10, 12}
+# 不再按僵尸类型一刀切地排除目标: 潜水僵尸浮出水面、矿工钻出地面、气球被打掉时
+# 都能被直行弹命中, 按类型排掉会让这些时机完全失去追踪。改由下面的"卡住清理"
+# 兜底: 打不中的子弹贴着目标磨蹭一会儿就清掉, 不会绕圈也不会越积越多。
+# 清理: 子弹贴着目标(<=55px)超过 0.35s 还在、或 1.5s 内一次都没能更接近目标，
+# 判定为"打不中"，直接把 mDead 置 1 让它消失。
+HOMING_STUCK_RADIUS = 55.0
+HOMING_STUCK_SECONDS = 0.35
+HOMING_STALL_SECONDS = 1.5
 
 OFF_COIN_ARRAY = 0xFC
 OFF_COIN_MAX = 0x100
@@ -222,9 +239,97 @@ DEFAULT_MIN_RATE = 50
 TANGLE_KELP_FIX_ADDR = 0x46DC4F
 TANGLE_KELP_FIX_ORIG = b"\x0F\x84\xCF\x00\x00\x00"
 TANGLE_KELP_FIX_ON = b"\x90" * 6
+# "卡牌无限制"只做一件事: 紫卡不再要求"先有基础植物", 其余底层规则(地形、一格一株、
+# 升级替换)全部保持原样。只改两个站点:
+# 1) 0x421390  卡片可用性: 检查场上有没有基础植物(双发/荷叶...), 直接返回 true
+# 2) 0x41197A  空格子 + 紫卡原本直接返回 8(不能种)。改成跳到 0x41198B 那一段:
+#    香蒲仍查"这一格是不是水格"(0x410280: tile==3), 其余紫卡(含玉米炮)返回 0
+#    —— 于是紫卡像普通植物一样种在空地上, 地形照旧。
+#    玉米炮(0x2F)占两格, 0x41198B 原本调 0x410ad0 要求"两格都是玉米投手"; 无限制下
+#    这样等于种不下去, 所以把那次 call 换成下面的自写校验(见 COB_CHECK_*)。
+# 以下两个站点明确不动(改了就出事):
+# 0x4118DB (Board::CanPlantAt: "格子上的植物不是要求的底座 → 失败" 的 je)
+#    抹掉它会让"种到别的植物身上"通过校验, 但游戏不会删掉原植物 → 一格里叠两株植物。
+# 0x469860 (逐格"底座是否合法")
+#    植物绘制/升级预览也调它(0x413DF6), 恒真会让所有植物在持卡时闪黑影。
+#    这两个地址只留作"关闭功能时把老版本残留的补丁还原"。
 UPGRADE_FREE_ADDR = 0x421390
 UPGRADE_FREE_ORIG = b"\x51\x53\x57"
 UPGRADE_FREE_ON = b"\xB0\x01\xC3"
+CANPLANT_UPGRADE_ADDR = 0x41197A
+CANPLANT_UPGRADE_ORIG = b"\x74\x46"
+CANPLANT_UPGRADE_ON = b"\xEB\x0F"
+# 3) 0x41198E 这个 jne 是"种子是玉米炮就走两格校验"的分支, 必须保留; 真正要看的是
+#    它下面那句 call —— 原来的 0x410ad0 已换成 COB_CHECK_STUB(见下)。
+#    曾经把它改成 EB 1C 直接跳过, 会越过墓碑/相邻植物种下去把人家盖掉, 所以只留原字节,
+#    用于关闭时还原老版本残留的"跳过"补丁。
+CANPLANT_COB_ADDR = 0x41198E
+CANPLANT_COB_ORIG = b"\x75\x1C"
+CANPLANT_COB_ON = b"\xEB\x1C"
+# 玉米炮占"点击格 + 右一格", 所以两格都要干净才准种:
+#   1) 两格都不能有植物(植物数组 0xC4/0xC8, 用游戏自己的 GetPlantAt 0x4107B0 查)
+#   2) 两格的地块类型(board+0x180, [col*6+row])不能是 0(棋盘外) 或 2(不可种地块)
+#   3) 两格都不能有占格物(墓碑/梯子/花瓶: 列表指针 board+0x134, 数量 board+0x144,
+#      步长 0xEC, +8 是类型(0=空槽), +0x10/+0x14 是列/行)
+# 判定写在 0x6D4EA0: .text 虚拟长度(0x6D4E9C)之后、同一页零填充区, 没有真实代码。
+# 入口 ecx=board, [esp+4]=列, [esp+8]=行, 出口 al=1 可种 / 0 不可种, ret 8。
+COB_CHECK_STUB_ADDR = 0x6D4EA0
+COB_CHECK_CALL_ADDR = 0x411996
+COB_CHECK_CALL_ORIG = b"\xE8\x35\xF1\xFF\xFF"
+COB_CHECK_CALL_ON = b"\xE8\x05\x35\x2C\x00"
+COB_CHECK_STUB = (
+    b"\x53\x56\x57\x55"                      # push ebx/esi/edi/ebp
+    b"\x83\xEC\x0C"                          # sub  esp,0xC   局部: c / 行 / 右格列
+    b"\x8B\xE9"                              # mov  ebp,ecx          board
+    b"\xFF\x74\x24\x24"                      # push dword [esp+0x24] (行)
+    b"\xFF\x74\x24\x24"                      # push dword [esp+0x24] (列)
+    b"\xE8\x1A\xBC\xD3\xFF"                  # call 0x410AD0  原生"两格都是玉米投手"
+    b"\x84\xC0\x74\x18"                      # test al,al / je 自判   (原生不通过)
+    b"\xB0\x01\x83\xC4\x0C\x5D\x5F\x5E\x5B\xC2\x08\x00"   # 可种: al=1 返回
+    b"\x30\xC0\x83\xC4\x0C\x5D\x5F\x5E\x5B\xC2\x08\x00"   # 不可种: al=0 返回
+    # 自己判: 两格都必须"没有植物 + 地块可种 + 没有墓碑/梯子/花瓶"
+    b"\x8B\x44\x24\x20"                      # mov  eax,[esp+0x20]   列
+    b"\x89\x04\x24"                          # mov  [esp],eax        c = 列
+    b"\x89\x44\x24\x08"                      # mov  [esp+8],eax
+    b"\xFF\x44\x24\x08"                      # inc  dword [esp+8]    右格列
+    b"\x8B\x44\x24\x24"                      # mov  eax,[esp+0x24]   行
+    b"\x89\x44\x24\x04"                      # mov  [esp+4],eax
+    b"\x8B\x04\x24"                          # mov  eax,[esp]
+    b"\x83\xF8\x07\x7F\xD5"                  # cmp  eax,7 / jg 不可种  (右格出界)
+    # loop: 逐格检查
+    b"\x8B\x04\x24\x50"                      # mov eax,[esp] / push eax
+    b"\x8B\x5C\x24\x08\x8B\xD5"              # ebx=行, edx=board
+    b"\xE8\xB0\xB8\xD3\xFF"                  # call 0x4107B0 (GetPlantAt)
+    b"\x85\xC0\x75\xC2"                      # 有植物 -> 不可种
+    b"\x8B\x04\x24\x6B\xC0\x06"              # imul eax,eax,6
+    b"\x03\x44\x24\x04"                      # add  eax,[esp+4]      +行
+    b"\x8B\x84\x85\x80\x01\x00\x00"          # mov eax,[ebp+eax*4+0x180]
+    b"\x83\xF8\x02\x74\xAC"                  # 地块==2 -> 不可种
+    b"\x85\xC0\x74\xA8"                      # 地块==0 -> 不可种
+    b"\x8B\x7C\x24\x04\x8B\x04\x24"          # edi=行, eax=列
+    b"\x8B\x95\x34\x01\x00\x00"              # mov edx,[ebp+0x134]
+    b"\x85\xD2\x74\x2C"                      # 没有占格物 -> 下一格
+    b"\x8B\xB5\x44\x01\x00\x00"              # mov esi,[ebp+0x144]
+    b"\x85\xF6\x7E\x22"                      # 数量<=0 -> 下一格
+    b"\x69\xF6\xEC\x00\x00\x00\x03\xF2"      # esi = 末尾指针
+    # gloop: 扫占格物(+8 类型, +0x10 列, +0x14 行)
+    b"\x83\x7A\x08\x00\x74\x0A"              # 空槽 -> 下一个
+    b"\x39\x42\x10\x75\x05"                  # 列不同 -> 下一个
+    b"\x39\x7A\x14\x74\x22"                  # 行列相同 -> 不可种
+    b"\x81\xC2\xEC\x00\x00\x00\x3B\xD6\x72\xE6"   # 下一个 / 循环
+    # next: 换下一格
+    b"\xFF\x04\x24\x8B\x04\x24"
+    b"\x3B\x44\x24\x08\x7E\x8A"              # c <= 右格列 -> loop
+    b"\xB0\x01\x83\xC4\x0C\x5D\x5F\x5E\x5B\xC2\x08\x00"   # 可种
+    b"\x30\xC0\x83\xC4\x0C\x5D\x5F\x5E\x5B\xC2\x08\x00"   # 不可种
+)
+COB_CHECK_STUB_ORIG = b"\x00" * len(COB_CHECK_STUB)
+CANPLANT_BASE_ADDR = 0x4118DB
+CANPLANT_BASE_ORIG = b"\x74\x0D"
+CANPLANT_BASE_ON = b"\x90\x90"
+UPGRADE_BASE_ADDR = 0x469860
+UPGRADE_BASE_ORIG = b"\x55\x8B\xEC\x83\xE4\xF8"
+UPGRADE_BASE_ON = b"\xB0\x01\xC2\x04\x00\x90"
 
 AUTO_COLLECT_ADDR = 0x4352F2
 AUTO_COLLECT_OFF = 0x75
@@ -287,6 +392,21 @@ BOX_SIZE = {25: (190, 150), 24: (42, 60), 16: (46, 110), 12: (110, 90), 13: (120
 DEFAULT_BOX = (62, 100)
 BOX_OFFSET_X = 20
 THREAT_TYPES = (23, 32, 25)
+SNORKEL_ZOMBIE = 11
+
+
+def zombie_hittable(z):
+    """这个僵尸此刻能不能被普通子弹打中(照搬 Zombie::CanBeHit 0x5466CE 的判据)。
+
+    - 潜水僵尸(类型 11)在水池里、+0x51 == 0 时是"沉在水下", 打不到;
+      它浮出水面啃植物时 +0x51 非 0, 这期间才是正常目标。
+    - +0xBE 非 0 的特殊状态(气球飘在空中、矿工在地下...)同样要吃特殊子弹才打得到。
+    """
+    if z.get("mask"):
+        return False
+    if z.get("type") == SNORKEL_ZOMBIE and z.get("in_pool") and not z.get("surfaced"):
+        return False
+    return True
 
 COLOR_SPECIAL = "#ff3b30"
 COLOR_ARMOR = "#ff9500"
@@ -473,6 +593,7 @@ class PvZ:
         self._upgrade_free = False
         # 缩短发射间隔: {(植物下标, 种类): 原始 mLaunchRate}
         self._rate_saved = {}
+        self._pj_track = {}
         # 免阳光: {植物定义下标: 原始阳光价格}
         self._cost_saved = {}
         # 临时借行: {(植物下标, 种类): (下标, 种类, 原行)}
@@ -600,9 +721,7 @@ class PvZ:
                                       TANGLE_KELP_FIX_ON, False)
             self._tangle_fixed = False
         if self._upgrade_free:
-            self._patch_bytes_checked(UPGRADE_FREE_ADDR, UPGRADE_FREE_ORIG,
-                                      UPGRADE_FREE_ON, False)
-            self._upgrade_free = False
+            self.set_unlimited_cards(False)
 
     def set_tangle_kelp_fix(self, enabled=True):
         ok = self._patch_bytes_checked(TANGLE_KELP_FIX_ADDR, TANGLE_KELP_FIX_ORIG,
@@ -611,10 +730,34 @@ class PvZ:
         return ok
 
     def set_unlimited_cards(self, enabled=True):
-        ok = self._patch_bytes_checked(UPGRADE_FREE_ADDR, UPGRADE_FREE_ORIG,
-                                       UPGRADE_FREE_ON, enabled)
-        self._upgrade_free = bool(ok and enabled)
-        return ok
+        """紫卡去前置: 不再要求"先种基础植物", 但地形/一格一株/升级替换规则保持原样。
+
+        改 0x421390(卡片可用)、0x41197A(空格子可种), 香蒲的水格校验保留;
+        玉米炮(占两格)的"两格都要空"改由 COB_CHECK_STUB 自己判(0x411996 的 call),
+        关掉时顺手还原老版本可能残留的危险补丁。
+        """
+        if not enabled:
+            # 先断开 call 再把代码洞清回 0, 免得还有线程跳进半截桩
+            self._patch_bytes_checked(COB_CHECK_CALL_ADDR, COB_CHECK_CALL_ON,
+                                      COB_CHECK_CALL_ORIG, True)
+            self._patch_bytes_checked(COB_CHECK_STUB_ADDR, COB_CHECK_STUB,
+                                      COB_CHECK_STUB_ORIG, True)
+            self._patch_bytes_checked(UPGRADE_BASE_ADDR, UPGRADE_BASE_ON,
+                                      UPGRADE_BASE_ORIG, True)
+            self._patch_bytes_checked(CANPLANT_BASE_ADDR, CANPLANT_BASE_ON,
+                                      CANPLANT_BASE_ORIG, True)
+            self._patch_bytes_checked(CANPLANT_COB_ADDR, CANPLANT_COB_ON,
+                                      CANPLANT_COB_ORIG, True)
+        ok_stub = self._patch_bytes_checked(COB_CHECK_STUB_ADDR, COB_CHECK_STUB_ORIG,
+                                            COB_CHECK_STUB, enabled)
+        ok_cob = self._patch_bytes_checked(COB_CHECK_CALL_ADDR, COB_CHECK_CALL_ORIG,
+                                           COB_CHECK_CALL_ON, enabled)
+        ok1 = self._patch_bytes_checked(UPGRADE_FREE_ADDR, UPGRADE_FREE_ORIG,
+                                        UPGRADE_FREE_ON, enabled)
+        ok2 = self._patch_bytes_checked(CANPLANT_UPGRADE_ADDR, CANPLANT_UPGRADE_ORIG,
+                                        CANPLANT_UPGRADE_ON, enabled)
+        self._upgrade_free = bool(enabled and (ok1 or ok2 or ok_cob or ok_stub))
+        return bool(ok1 and ok2)
 
     def set_plant_invincible(self, enabled=True):
         """植物无敌: 用补丁组把"被啃 / 爆炸 / 投掷 / 子弹 / 巨人压扁 / 地刺"等
@@ -703,6 +846,12 @@ class PvZ:
         if not pptr:
             return 0
         zombies = [z for z in self.zombies() if z["hp"] > 0 and not z["dead"]]
+        # 只把"现在真能打中"的僵尸算作目标/借行依据: 潜水僵尸沉在水里时
+        # (类型 11 且 +0x51 == 0)哪怕就在本行前方也打不中, 不能因为它在本行就
+        # 不借行, 否则射手一直在做无效输出。
+        hittable = [z for z in zombies if zombie_hittable(z)]
+        if hittable:
+            zombies = hittable
         if not zombies:
             return 0
         by_row = {}
@@ -1215,6 +1364,9 @@ class PvZ:
                          else "自定僵尸#%d" % ztype), "phase": phase,
                 "x": x, "y": y, "hp": hp, "hp_max": hp_max, "helm": helm, "shield": shield,
                 "dead": dead, "ba": b_ba, "dying": is_dying,
+                "mask": data[base + Z_MASK],
+                "in_pool": data[base + Z_IN_POOL],
+                "surfaced": data[base + Z_SURFACED],
             })
         out.sort(key=lambda z: (z["row"], -z["x"]))
         return out
@@ -1595,6 +1747,14 @@ class PvZ:
         速度方向改写为"指向最近僵尸命中盒中心"，并把子弹所在行同步到目标行，
         这样原本只在本行判定命中的子弹也能跨行命中。投掷类子弹额外压平高度，
         否则会因为 z 高度不在落地判定范围内而永远打不到僵尸。
+
+        目标只挑"此刻真能被普通子弹命中"的僵尸(Zombie::CanBeHit, 0x5466CE):
+        潜水僵尸沉在水下时(类型 11 且 +0x51 == 0)引擎判定打不到, 气球飘在空中 /
+        矿工在地下时 +0xBE 非 0 也打不到。以前不看这些, 照样把子弹引过去, 全打在
+        空气里, 还被"卡住清理"删掉 —— 表现就是"潜水僵尸浮头啃植物了却没有任何追踪
+        效果"。现在这类僵尸一律不瞄, 它们一露头(标志翻转)立刻重新成为目标。
+        每颗子弹锁定一个目标(不再每帧挑最近的乱横跳), 真打不动就把该僵尸拉黑换个
+        目标继续追, 全场都打不动才让它消失。
         """
         st = self.state()
         board = st.get("board") if st else 0
@@ -1602,25 +1762,88 @@ class PvZ:
         if not pptr:
             return 0
 
+        aims_all = []
         aims = []
         for z in self.zombies():
             if z["dead"] or z["hp"] <= 0:
                 continue
             w, h = BOX_SIZE.get(z["type"], DEFAULT_BOX)
-            aims.append((z["row"], z["x"] + w * 0.5, z["y"] + h * 0.45))
+            aim = (z["row"], z["x"] + w * 0.5, z["y"] + h * 0.45, z["index"])
+            aims_all.append(aim)
+            # 只瞄"现在真能打中"的: 潜水僵尸沉在水里时(type 11 且 +0x51 == 0),
+            # 引擎 Zombie::CanBeHit(0x5466CE) 直接判"打不到", 瞄它等于白送子弹;
+            # 它一浮出水面啃植物(+0x51 非 0)立刻重新成为目标。
+            if zombie_hittable(z):
+                aims.append(aim)
         if not aims:
-            return 0
+            aims = aims_all  # 全场都暂时打不到(比如都在水里), 只能照旧指过去
+        aim_at = {a[3]: a for a in aims}
 
+        now = time.time()
+        track = self._pj_track
+        seen = set()
         moved = 0
         for p in self.projectiles():
+            idx = p["index"]
+            seen.add(idx)
             px, py = p["x"], p["y"]
-            row, tx, ty = min(aims, key=lambda a: (a[1] - px) ** 2 + (a[2] - py) ** 2)
+            base = pptr + idx * PROJECTILE_STRIDE
+            rec = track.get(idx)
+            if rec is None or now - rec["seen"] > 0.5:
+                rec = {"min": None, "improved": now, "near": None,
+                       "target": None, "black": set()}
+            rec["seen"] = now
+            track[idx] = rec
+            if not aims:
+                rec["target"] = None
+                continue
+
+            # 拉黑只对"现在打不到"的僵尸有效: 它一露头(进回 aim_at)就自动解禁。
+            if rec["black"]:
+                rec["black"] = {i for i in rec["black"] if i not in aim_at}
+            # 锁定目标: 选定了就死追, 只有它没了/打不到才换。原来每帧挑"最近"
+            # 会让子弹在几个僵尸之间来回横跳, 画锯齿而且更容易被判成卡住。
+            ti = rec.get("target")
+            if ti not in aim_at:
+                ti = None
+            if ti is None:
+                pool = [a for a in aims if a[3] not in rec["black"]] or aims
+                row, tx, ty, ti = min(
+                    pool, key=lambda a: (a[1] - px) ** 2 + (a[2] - py) ** 2)
+                rec["target"] = ti
+                rec["min"] = None
+                rec["improved"] = now
+                rec["near"] = None
+            else:
+                row, tx, ty, _ = aim_at[ti]
+
             dx, dy = tx - px, ty - py
             dist = (dx * dx + dy * dy) ** 0.5
+            if rec["min"] is None or dist < rec["min"] - 1.0:
+                rec["min"] = dist
+                rec["improved"] = now
+            if dist <= HOMING_STUCK_RADIUS:
+                if rec["near"] is None:
+                    rec["near"] = now
+            else:
+                rec["near"] = None
+
+            # 贴着目标磨蹭/长期没靠近 = 这个僵尸打不动(特殊状态)。先把它拉黑
+            # 换下一个目标, 全场都拉黑了才让子弹消失 —— 不再无缘无故删子弹。
+            if (rec["near"] is not None and now - rec["near"] > HOMING_STUCK_SECONDS) \
+                    or now - rec["improved"] > HOMING_STALL_SECONDS:
+                rec["black"].add(ti)
+                rec["target"] = None
+                rec["min"] = None
+                rec["improved"] = now
+                rec["near"] = None
+                if not [a for a in aims if a[3] not in rec["black"]]:
+                    self.write_u8(base + PJ_DEAD, 1)
+                    track.pop(idx, None)
+                continue
             if dist < 0.5:
                 continue
             speed = min(HOMING_SPEED, dist)
-            base = pptr + p["index"] * PROJECTILE_STRIDE
 
             if p["motion"] != HOMING_TRACK_MOTION:
                 self._write_i32(base + PJ_MOTION, HOMING_TRACK_MOTION)
@@ -1632,6 +1855,9 @@ class PvZ:
             if p["row"] != row:
                 self._write_i32(base + PJ_ROW, int(row))
             moved += 1
+
+        for idx in [i for i in track if i not in seen]:
+            track.pop(idx, None)
         return moved
 
     def loot_on_field(self):
@@ -1735,7 +1961,7 @@ def run_overlay(pvz):
         "scroll": 0, "k": 1.0,
         "plant_anywhere": False, "free_planting": False, "no_cooldown": False,
         "shoot_fast": False, "butter": False, "wake_patch": False, "invincible": False,
-        "unlimited_cards": False, "speed_idx": 1,
+        "unlimited_cards": False, "speed_value": 1.0,
         "homing": False, "loot_at": 0.0, "home_at": 0.0, "shoot_at": 0.0,
     }
     keys = {}
@@ -2036,7 +2262,7 @@ def run_overlay(pvz):
             set_msg("卡牌无限制: 原始字节不匹配，未写入")
             return
         ui["unlimited_cards"] = want
-        set_msg("卡牌无限制(紫卡不需要普通植物): " + ("开" if want else "关"))
+        set_msg("卡牌无限制(紫卡不用底座, 地形仍按规则): " + ("开" if want else "关"))
 
     def act_free_planting():
         want = not ui["free_planting"]
@@ -2098,12 +2324,20 @@ def run_overlay(pvz):
         set_msg("当前 GOTY 地址表未提供/未通过校验永久黄油补丁: %s" % last)
 
     def act_speed():
-        speeds = (0.5, 1.0, 2.0, 5.0, 10.0)
-        ui["speed_idx"] = (ui["speed_idx"] + 1) % len(speeds)
-        speed = speeds[ui["speed_idx"]]
         try:
-            actual = pvz.set_game_speed(speed)
-            set_msg("游戏速度: %.1fx" % actual)
+            val = simpledialog.askfloat(
+                "游戏速度", "输入倍数（0.05 ~ 10.0，1.0 为正常速度）：",
+                initialvalue=float(ui.get("speed_value", 1.0)),
+                minvalue=0.05, maxvalue=10.0, parent=root)
+        except Exception as exc:
+            set_msg("设置速度失败: %s" % exc)
+            return
+        if val is None:
+            return
+        ui["speed_value"] = float(val)
+        try:
+            actual = pvz.set_game_speed(ui["speed_value"])
+            set_msg("游戏速度: %.2fx" % actual)
         except Exception as exc:
             set_msg(str(exc))
 
@@ -2583,7 +2817,7 @@ def run_overlay(pvz):
                     ("act", "自由召唤僵尸", None, "设置", act_spawn_zombie),
 
                     ("hdr", "⑥ 战局 / 关卡"),
-                    ("act", "游戏速度循环", None, "0.5-10x", act_speed),
+                    ("act", "游戏速度倍数", None, "F10", act_speed),
                     ("act", "跳关", None, "Ctrl+F12", act_skip_level),
                     ("act", "解锁小游戏/解谜/生存", None, "设置", act_unlock_modes),
                     ("act", "直接进入模式(主菜单)", None, "设置", act_enter_mode),
