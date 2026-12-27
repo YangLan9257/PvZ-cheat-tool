@@ -9,7 +9,8 @@ Plants vs. Zombies 1.2.0.1096 (Steam GOTY) 透视 + 多功能修改器
     现在在植物空闲时把行临时借给目标行、并把 mLaunchCounter(+0x58) 清零，
     由游戏自己按目标行出弹，下一轮再还原，于是任何射手都能像香蒲一样打全场。
   - 缩短发射间隔: 直接压缩 mLaunchRate(+0x5C)(开火后计数器重装填为 rate-rand(15))，
-    香蒲/双发这类"计数器==固定值才追加出弹"的植物保留安全下限，避免只播动画不出弹。
+    但开火判定每帧都跑、不等攻击动画播完，rate 低于该植物动画长度就会抽搐且不出弹，
+    所以按 Shoot(0x465220) 里设置的 mShootingCounter 逐种植物保留下限。
   - 子弹追踪: 统一改写为直行类运动 + 外部速度引导，瞄准僵尸命中盒中心、
     把子弹所在行同步到目标行，并压平投掷类子弹的高度。
   - 界面: 阳光/僵尸/植物/花园等信息竖排贴在游戏窗口右侧外面、垂直居中(背景透明)；
@@ -51,8 +52,27 @@ UD_PHONOGRAPH = 0x22C
 UD_CHOCOLATE = 0x254
 UD_TREE_FOOD = 0x25C
 PURCHASE_COUNT_OFFSET = 1000
-COINS_OFF = 0x50
+# 金币: player_info+0x54。存档里以 10 为单位存，显示值 = 字段 × 10
+# (pvztools writes.money 同样的换算: 读 *10, 写 //10)，字段上限 99999 → 显示 999,990。
+# 注意 +0x50 是冒险关卡(level)，不是金币。
+COINS_OFF = 0x54
+COINS_UNIT = 10
+COINS_RAW_MAX = 99999
 ADVENTURE_LEVEL_OFF = 0x50
+
+# 花园消耗品(疯狂戴夫商店有售): (键, UserData 偏移, 显示名, 商店单价, "补满"目标)
+# 库存字段的编码是 1000+数量 —— 反汇编 0x4152E0 里"有没有道具"用的就是
+# cmp [userdata+0x224], 0x3E8（jg 才算有），所以 1000 是零点、超出部分才是持有数；
+# 使用道具时对应字段 dec(肥料 0x52DA8B / 杀虫剂 0x52DB83 / 巧克力 0x52D6A5)。
+# 留声机(+0x22C)是一次性解锁，只有 0/1，不累计。
+# 单价即商店标价，想改价直接改这里即可。
+GARDEN_ITEMS = (
+    ("fertilizer", UD_FERTILIZER, "肥料", 750, 20),
+    ("bug_spray", UD_BUG_SPRAY, "杀虫剂", 1000, 20),
+    ("phonograph", UD_PHONOGRAPH, "留声机", 1000, 1),
+    ("chocolate", UD_CHOCOLATE, "巧克力", 1000, 10),
+    ("tree_food", UD_TREE_FOOD, "智慧树肥", 2500, 10),
+)
 
 POT_STRIDE = 0x58
 POT_SEED = 0x0
@@ -161,33 +181,42 @@ ADVENTURE_FINISHED_OFF = 0x58
 SHOOTER_TYPES = {0, 5, 7, 8, 10, 13, 18, 24, 26, 28, 29, 32, 34, 39, 40, 42, 43, 44}
 
 # "缩短发射间隔": 直接压缩 mLaunchRate(+0x5C)。
-# 反汇编(0x465BE0): 开火后 mLaunchCounter(+0x58) 被重装填成 mLaunchRate - rand(15)，
-# 计数器减到 0 就开火，所以 mLaunchRate 就是发射间隔(帧, 100 帧/秒)，改小即真·加速。
+# 反汇编(0x465BE0): 每帧 dec mLaunchCounter(+0x58)，减到 <=0 就重装填
+# mLaunchRate - rand(15) 并立刻开火，所以 mLaunchRate 就是发射间隔(帧, 100 帧/秒)。
+# 注意调用点(0x4697E8)只判 plant+0x48 == 1，而这个字段是构造时(0x463FF9)从
+# gPlantDefs+0x18 拷进来的"是否射手"标志(射手恒 1/其余 0)，并不代表动画是否播完
+# —— 开火判定每帧都会跑。
+# 开火时 Shoot(0x465220) 会把 mShootingCounter(+0x90) 重设成该植物的攻击动画长度：
+# 豌豆类 35、小喷菇/仙人掌 29、胆小菇 25、双发的第二发 26、大喷菇 50、香蒲 50、
+# 卷心菜 32、玉米 30、西瓜 36、机枪射手 100、忧郁菇 200。
+# 因此 rate 一旦低于动画长度，下一轮就会把播到一半的动画打断重播 —— 表现就是
+# 植物抽搐、而且这一发不出弹(旧版把大喷菇/机枪/忧郁菇/双发压到 40~66 正是这个原因)。
+# 另外重装填范围是 rate-14..rate，下限还要再加 14 帧，再留 1 帧余量。
 SHOOT_INTERVAL_FACTOR = 1.0 / 3.0
-# 但香蒲的追加刺是在"计数器 == 50"时出、双发/裂荚/三线的第二发是在"== 25"时出，
-# 重装填范围是 rate-14..rate，所以这些植物的 rate 必须大于阈值+14，
-# 否则计数器跨不到触发值 —— 只会播攻击动画却不出弹(之前的卡动画就是这个原因)。
+# 下限 = 攻击动画长度 + 15(帧)。双发/裂荚的第二发既受"计数器==25 才出弹"约束，
+# 又要让第二发那段 26 帧动画播完，所以取 25 + 26 + 15 ≈ 70。
+# 忧郁菇动画 200 帧、本身间隔就 200，等于不可加速，这里给 215 让它保持原速。
 SHOOTER_MIN_RATE = {
-    0: 1,     # 豌豆射手
-    5: 1,     # 寒冰射手
-    7: 40,    # 双发射手(==25 出弹)
-    8: 1,     # 小喷菇
-    10: 1,    # 大喷菇
-    13: 1,    # 胆小菇
-    18: 40,   # 三线射手(同双发)
-    24: 1,    # 海蘑菇
-    26: 1,    # 仙人掌
-    28: 40,   # 裂荚射手(==25 出弹)
-    29: 1,    # 杨桃
-    32: 1,    # 卷心菜投手
-    34: 1,    # 玉米投手
-    39: 1,    # 西瓜投手
-    40: 1,    # 机枪射手
-    42: 1,    # 忧郁菇
-    43: 65,   # 香蒲(==50 出刺)
-    44: 1,    # 冰西瓜
+    0: 50,    # 豌豆射手(动画 35)
+    5: 50,    # 寒冰射手(动画 35)
+    7: 70,    # 双发射手(第二发动画 26, 还要求计数器跨过 25)
+    8: 50,    # 小喷菇(动画 29)
+    10: 65,   # 大喷菇(动画 50)
+    13: 40,   # 胆小菇(动画 25)
+    18: 55,   # 三线射手
+    24: 50,   # 海蘑菇(动画 35)
+    26: 45,   # 仙人掌(动画 29)
+    28: 70,   # 裂荚射手(同双发)
+    29: 50,   # 杨桃(动画 35)
+    32: 50,   # 卷心菜投手(动画 32)
+    34: 45,   # 玉米投手(动画 30)
+    39: 55,   # 西瓜投手(动画 36)
+    40: 115,  # 机枪射手(动画 100)
+    42: 215,  # 忧郁菇(动画 200, 等于不可加速)
+    43: 65,   # 香蒲(动画 50, 追加刺在计数器==50 出)
+    44: 55,   # 冰西瓜(动画 36)
 }
-DEFAULT_MIN_RATE = 1
+DEFAULT_MIN_RATE = 50
 
 
 TANGLE_KELP_FIX_ADDR = 0x46DC4F
@@ -618,7 +647,9 @@ class PvZ:
 
         开火时游戏会把 mLaunchCounter 重装填为 mLaunchRate - rand(15)，计数器减到 0
         就出弹，所以直接改小 mLaunchRate 就是真·缩短间隔(不额外塞子弹)。
-        香蒲/双发这类"计数器==某值才追加出弹"的植物有下限，见 SHOOTER_MIN_RATE。
+        但开火判定每帧都跑、并不等攻击动画播完，而每次开火都会重设攻击动画
+        (mShootingCounter +0x90)，所以 rate 不能低于该植物的攻击动画长度，
+        否则动画会被反复打断重播(抽搐且不出弹)。各植物下限见 SHOOTER_MIN_RATE。
         """
         factor = SHOOT_INTERVAL_FACTOR if factor is None else float(factor)
         st = self.state()
@@ -1084,18 +1115,56 @@ class PvZ:
             stat["music"] += musicdone
         return stat
 
-    def refill_garden_items(self):
+    def garden_stock(self):
+        """读花园消耗品库存(件)和金币; 读不到存档返回 None。"""
         info = self.player_info()
         if not info:
-            return False
-        ok = True
-        ok &= self._write_i32(info + UD_FERTILIZER, PURCHASE_COUNT_OFFSET + 20)
-        ok &= self._write_i32(info + UD_BUG_SPRAY, PURCHASE_COUNT_OFFSET + 20)
-        ok &= self._write_i32(info + UD_CHOCOLATE, PURCHASE_COUNT_OFFSET + 10)
-        ok &= self._write_i32(info + UD_TREE_FOOD, PURCHASE_COUNT_OFFSET + 10)
-        if self.read_i32(info + UD_PHONOGRAPH) == 0:
-            ok &= self._write_i32(info + UD_PHONOGRAPH, 1)
-        return bool(ok)
+            return None
+        stock = {"coins": self.read_i32(info + COINS_OFF) * COINS_UNIT}
+        for key, off, _label, _price, _target in GARDEN_ITEMS:
+            if key == "phonograph":
+                stock[key] = 1 if self.read_i32(info + off) > 0 else 0
+            else:
+                stock[key] = max(0, self.read_i32(info + off) - PURCHASE_COUNT_OFFSET)
+        return stock
+
+    def buy_garden_items(self, plan):
+        """按商店单价结账: 只补 plan 里缺的数量, 金币一次性扣除。
+
+        写入方式和商品购买一致(库存字段 = 1000 + 数量, 金币字段减去总价)；
+        任何一步写失败就回滚成原值, 不会出现"扣了钱没加到货"。
+        """
+        info = self.player_info()
+        stock = self.garden_stock()
+        if not info or stock is None:
+            return {"ok": False, "reason": "nostock"}
+        offsets = {k: off for k, off, _l, _p, _t in GARDEN_ITEMS}
+        prices = {k: price for k, _o, _l, price, _t in GARDEN_ITEMS}
+        cost = sum(prices[k] * int(n) for k, n in plan.items())
+        if cost <= 0:
+            return {"ok": False, "reason": "nothing"}
+        coins = int(stock["coins"])
+        if coins < cost:
+            return {"ok": False, "reason": "poor", "cost": cost, "coins": coins}
+
+        saved = {k: self.read_i32(info + offsets[k]) for k in plan}
+
+        def rollback():
+            for key, val in saved.items():
+                self._write_i32(info + offsets[key], val)
+
+        for key, need in plan.items():
+            if key == "phonograph":
+                val = 1
+            else:
+                val = PURCHASE_COUNT_OFFSET + int(stock[key]) + int(need)
+            if not self._write_i32(info + offsets[key], val):
+                rollback()
+                return {"ok": False, "reason": "write"}
+        if not self._write_i32(info + COINS_OFF, (coins - cost) // COINS_UNIT):
+            rollback()
+            return {"ok": False, "reason": "write"}
+        return {"ok": True, "cost": cost, "coins": coins - cost}
 
     def zombies(self, include_dying=False):
         st = self.state()
@@ -1455,12 +1524,14 @@ class PvZ:
                 cnt += 1
         return cnt
 
-    def set_coins(self, value=999999):
+    def set_coins(self, value=999990):
+        """设置金币(参数是游戏里显示的金币数, 内部换算成 ×10 的存档单位)。"""
         info = self.player_info()
         if not info:
             return None
-        if self._write_i32(info + COINS_OFF, value):
-            return self.read_i32(info + COINS_OFF)
+        raw = max(0, min(COINS_RAW_MAX, int(value) // COINS_UNIT))
+        if self._write_i32(info + COINS_OFF, raw):
+            return self.read_i32(info + COINS_OFF) * COINS_UNIT
         return None
 
     def set_zombie_size(self, scale=1.0):
@@ -1642,7 +1713,7 @@ def find_game_hwnd(pid):
 
 def run_overlay(pvz):
     import tkinter as tk
-    from tkinter import simpledialog
+    from tkinter import messagebox, simpledialog
 
     root = tk.Tk()
     root.overrideredirect(True)
@@ -1729,9 +1800,49 @@ def run_overlay(pvz):
 
     def act_refill():
         if not pvz.pm:
+            set_msg("补花园道具: 未附加进程")
             return
-        ok = pvz.refill_garden_items()
-        set_msg("花园道具已补满" if ok else "补道具: 还没找到玩家存档")
+        stock = pvz.garden_stock()
+        if stock is None:
+            set_msg("补花园道具: 还没找到玩家存档")
+            return
+        labels = {k: l for k, _o, l, _p, _t in GARDEN_ITEMS}
+        prices = {k: p for k, _o, _l, p, _t in GARDEN_ITEMS}
+        plan = {}
+        for key, _off, _label, _price, target in GARDEN_ITEMS:
+            need = target - int(stock[key])
+            if need > 0:
+                plan[key] = need
+        if not plan:
+            set_msg("补花园道具: 库存都够了(金币 %d)" % stock["coins"])
+            return
+        lines = []
+        cost = 0
+        for key, need in plan.items():
+            sub = need * prices[key]
+            cost += sub
+            lines.append("%s ×%d（现有 %d，单价 %d）= %d 金币" % (
+                labels[key], need, stock[key], prices[key], sub))
+        body = "按商店价补货：\n" + "\n".join(lines) + "\n\n合计 %d 金币，现有 %d 金币。" % (
+            cost, stock["coins"])
+        if stock["coins"] < cost:
+            messagebox.showwarning(
+                "金币不足", body + "\n\n金币不够，还差 %d，本次没有购买。" % (cost - stock["coins"]),
+                parent=root)
+            set_msg("补花园道具: 金币不足(需 %d，有 %d)，未购买" % (cost, stock["coins"]))
+            return
+        if not messagebox.askyesno("用金币补花园道具", body + "\n\n确认购买？", parent=root):
+            set_msg("补花园道具: 已取消")
+            return
+        res = pvz.buy_garden_items(plan)
+        if not res or not res.get("ok"):
+            reason = (res or {}).get("reason")
+            set_msg("补花园道具失败: " + {
+                "nostock": "找不到存档", "poor": "金币不足",
+                "write": "写内存失败", "nothing": "无需购买",
+            }.get(reason, str(reason)))
+            return
+        set_msg("补花园道具: 花 %d 金币买好，余 %d 金币" % (res["cost"], res["coins"]))
 
     def act_invincible():
         want = not ui["invincible"]
@@ -1846,7 +1957,7 @@ def run_overlay(pvz):
     def act_coins():
         if not pvz.pm:
             return
-        v = pvz.set_coins(999999)
+        v = pvz.set_coins(999990)
         set_msg("金币 -> %s" % (v if v is not None else "读不到存档"))
 
     def act_zsize():
@@ -2444,7 +2555,7 @@ def run_overlay(pvz):
                     ("act", "无限金币", None, "Ctrl+F5", act_coins),
                     ("tog", "自动收阳光+金币", ui["autosun"], "F7", act_autosun),
                     ("act", "照顾花园", None, "F5", act_care),
-                    ("act", "补满花园道具", None, "F9", act_refill),
+                    ("act", "补满花园道具(金币)", None, "F9", act_refill),
 
                     ("hdr", "③ 种植 / 卡牌"),
                     ("tog", "任意地形种植", ui["plant_anywhere"], "开关", act_plant_anywhere),
